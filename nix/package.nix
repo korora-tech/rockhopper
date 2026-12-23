@@ -3,7 +3,7 @@
 {
   lib,
   rustPlatform,
-  makeWrapper,
+  makeBinaryWrapper,
   pkg-config,
   fontconfig,
   freetype,
@@ -32,7 +32,8 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
 
   nativeBuildInputs = [
-    makeWrapper
+    # Not a shell script: `rockhopper` runs on every hotkey press.
+    makeBinaryWrapper
     pkg-config
   ];
   buildInputs = [

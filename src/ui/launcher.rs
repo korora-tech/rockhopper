@@ -14,9 +14,9 @@ use gpui_kit::base::Root;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, ClipboardItem, Context, Pixels, PlatformDisplay,
-    Point, Styled as _, WeakEntity, WindowBackgroundAppearance, WindowBounds, WindowId, WindowKind,
-    WindowOptions, px, size, transparent_black,
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, Pixels,
+    PlatformDisplay, Point, Styled as _, WeakEntity, WindowBackgroundAppearance, WindowBounds,
+    WindowId, WindowKind, WindowOptions, px, size, transparent_black,
 };
 
 use crate::apps::{self, App as DesktopApp};
@@ -251,26 +251,99 @@ impl Launcher {
                 self.load_emoji_font(cx);
             }
         }
-        self.refresh_index(cx);
-        // Read before the launcher takes keyboard focus, so the focused
-        // window is the one window commands act on.
-        let (focused, error) = focused_window_for_open(self.compositor.focused_window());
+        // Asked on a thread of its own while the window is created, so the
+        // two waits overlap.
+        let snapshot = {
+            let compositor = self.compositor.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || _ = tx.send(compositor.snapshot()));
+            rx
+        };
+        let options = self.window_options(KeyboardInteractivity::Exclusive, cx);
+        // Deferred: the view reads this launcher while it is built, which it
+        // cannot do inside this update.
+        self.opening = true;
+        let launcher = cx.entity();
+        cx.defer(move |cx| {
+            let opened = open_view(&launcher, start, options, cx);
+            launcher.update(cx, |this, cx| {
+                this.opening = false;
+                // The window is not on screen before control returns to the
+                // event loop, so this still sees the focus from before the
+                // launcher takes it: the window that window commands act on.
+                if let Ok(snapshot) = snapshot.recv() {
+                    this.apply_snapshot(snapshot, cx);
+                }
+                match opened {
+                    Ok((handle, view)) => {
+                        this.window = Some(handle);
+                        this.view = Some(view);
+                        // Hidden while it was opening.
+                        if this.hide_when_open {
+                            this.hide_when_open = false;
+                            this.hide(cx);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("rockhopper: could not open the launcher window: {err:#}")
+                    }
+                }
+                // None of these are needed for the first frame.
+                this.refresh_index(cx);
+                this.refresh_units(cx);
+                this.refresh_nix(cx);
+            });
+        });
+    }
+
+    /// Open the launcher window and close it again before it reaches the
+    /// screen. Finding the GPU, compiling the shaders and loading the fonts
+    /// happen once per process, and would otherwise all delay the first
+    /// opening.
+    pub fn warm_up(&mut self, cx: &mut Context<Self>) {
+        let options = self.window_options(KeyboardInteractivity::None, cx);
+        let launcher = cx.entity();
+        cx.defer(move |cx| {
+            let started = Instant::now();
+            match open_view(&launcher, Start::Search, options, cx) {
+                Ok((handle, _)) => {
+                    // Before the compositor's first configure is handled, so
+                    // nothing is ever shown.
+                    _ = handle.update(cx, |_, window, _| window.remove_window());
+                    eprintln!("rockhopper: ready to open after {:?}", started.elapsed());
+                }
+                Err(err) => eprintln!("rockhopper: could not prepare the window: {err:#}"),
+            }
+        });
+    }
+
+    fn apply_snapshot(&mut self, snapshot: compositor::Snapshot, cx: &mut Context<Self>) {
+        let (focused, error) = focused_window_for_open(snapshot.focused_window);
         if let Some(message) = error {
             eprintln!("rockhopper: {message}");
-            self.action_error = Some(message);
+            // An error the launcher was reopened to show matters more.
+            self.action_error.get_or_insert(message);
+            cx.notify();
         }
         self.focused_window = focused;
-        self.windows = self.compositor.windows();
-        self.workspaces = self.compositor.workspaces();
-        self.outputs = self.compositor.outputs();
+        self.windows = snapshot.windows;
+        self.workspaces = snapshot.workspaces;
+        self.outputs = snapshot.outputs;
         self.focused_workspace = self
             .workspaces
             .iter()
             .find(|workspace| workspace.is_focused)
             .map(|workspace| workspace.id.clone());
         self.rebuild_entries();
-        self.refresh_units(cx);
-        self.refresh_nix(cx);
+    }
+
+    /// Apply the configured theme and describe the window for the output it
+    /// should open on.
+    fn window_options(
+        &self,
+        keyboard_interactivity: KeyboardInteractivity,
+        cx: &mut Context<Self>,
+    ) -> WindowOptions {
         match self.config.appearance.theme {
             ThemeChoice::System => Theme::sync_system_appearance(None, cx),
             ThemeChoice::Light => Theme::change(ThemeMode::Light, None, cx),
@@ -284,13 +357,13 @@ impl Launcher {
         // negative margins so the frame lies off-screen.
         let display = target_display(
             self.config.appearance.output.as_deref(),
-            self.compositor.focused_output(),
+            || self.compositor.focused_output(),
             cx,
         );
         let output = display
             .as_ref()
             .map_or(size(px(1920.), px(1080.)), |d| d.bounds().size);
-        let options = WindowOptions {
+        WindowOptions {
             titlebar: None,
             display_id: display.as_ref().map(|d| d.id()),
             window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -308,43 +381,11 @@ impl Launcher {
                 anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
                 exclusive_zone: Some(px(-1.)),
                 margin: Some((-FRAME_INSET, -FRAME_INSET, -FRAME_INSET, -FRAME_INSET)),
-                keyboard_interactivity: KeyboardInteractivity::Exclusive,
+                keyboard_interactivity,
                 ..Default::default()
             }),
             ..Default::default()
-        };
-        // Deferred: the view reads this launcher while it is built, which it
-        // cannot do inside this update.
-        self.opening = true;
-        let launcher = cx.entity();
-        cx.defer(move |cx| {
-            let view_launcher = launcher.clone();
-            let opened = cx.open_window(options, |window, cx| {
-                let view =
-                    cx.new(|cx| view::LauncherView::new(view_launcher.clone(), start, window, cx));
-                let weak = view.downgrade();
-                view_launcher.update(cx, |this, _| this.view = Some(weak));
-                // gpui-kit's root paints the theme background; the backdrop
-                // is ours to draw.
-                cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
-            });
-            launcher.update(cx, |this, cx| {
-                this.opening = false;
-                match opened {
-                    Ok(handle) => {
-                        this.window = Some(handle.into());
-                        // Hidden while it was opening.
-                        if this.hide_when_open {
-                            this.hide_when_open = false;
-                            this.hide(cx);
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("rockhopper: could not open the launcher window: {err:#}")
-                    }
-                }
-            });
-        });
+        }
     }
 
     /// Apply test input to the open window, after this update, so the
@@ -452,7 +493,7 @@ impl Launcher {
         }
         if load {
             self.nix_cache = Some(path.clone());
-            self.set_nix_packages(Vec::new());
+            self.set_nix_packages(NixList::default());
         }
         if fetch {
             self.nix_attempt = Some(Instant::now());
@@ -461,9 +502,12 @@ impl Launcher {
         cx.spawn(async move |this, cx| {
             if load {
                 let from = path.clone();
-                if let Ok(packages) = cx.background_spawn(async move { nix::load(&from) }).await {
+                if let Ok(list) = cx
+                    .background_spawn(async move { NixList::load(&from) })
+                    .await
+                {
                     _ = this.update(cx, |this, cx| {
-                        this.set_nix_packages(packages);
+                        this.set_nix_packages(list);
                         cx.notify();
                     });
                 }
@@ -477,7 +521,7 @@ impl Launcher {
                 .await;
             let packages = match &fetched {
                 Ok(()) => cx
-                    .background_spawn(async move { nix::load(&path) })
+                    .background_spawn(async move { NixList::load(&path) })
                     .await
                     .ok(),
                 Err(_) => None,
@@ -499,23 +543,9 @@ impl Launcher {
         .detach();
     }
 
-    fn set_nix_packages(&mut self, packages: Vec<nix::Package>) {
-        self.nix_candidates = Rc::new(
-            packages
-                .iter()
-                .map(|package| Candidate {
-                    name: package.attr.clone(),
-                    secondary: package
-                        .main_program
-                        .iter()
-                        .chain((!package.description.is_empty()).then_some(&package.description))
-                        .cloned()
-                        .collect(),
-                    key: Some(nix_history_key(&package.attr)),
-                })
-                .collect(),
-        );
-        self.nix_packages = Rc::new(packages);
+    fn set_nix_packages(&mut self, list: NixList) {
+        self.nix_candidates = Rc::new(list.candidates);
+        self.nix_packages = Rc::new(list.packages);
     }
 
     /// Run a package with `nix run`, in a terminal when asked, and close.
@@ -964,36 +994,74 @@ impl Launcher {
     /// Rescan desktop entries in the background when their directories
     /// changed since the last scan.
     fn refresh_index(&mut self, cx: &mut Context<Self>) {
-        let dirs = apps::application_dirs();
-        let fingerprint = apps::fingerprint(&dirs);
-        if self.indexing || fingerprint == self.fingerprint {
+        if self.indexing {
             return;
         }
         self.indexing = true;
-        let theme = icons::theme(self.config.icon_theme.as_deref());
+        let known = self.fingerprint.clone();
+        let icon_theme = self.config.icon_theme.clone();
         cx.spawn(async move |this, cx| {
-            let started = std::time::Instant::now();
-            let found = cx
+            let changed = cx
                 .background_spawn(async move {
+                    let started = Instant::now();
+                    let dirs = apps::application_dirs();
+                    let fingerprint = apps::fingerprint(&dirs);
+                    if fingerprint == known {
+                        return None;
+                    }
                     let mut found = apps::scan(&dirs, &apps::Env::current());
+                    let theme = icons::theme(icon_theme.as_deref());
                     icons::resolve_all(&mut found, theme.as_deref());
-                    found
+                    eprintln!(
+                        "rockhopper: indexed {} apps in {:?}",
+                        found.len(),
+                        started.elapsed()
+                    );
+                    Some((found, fingerprint))
                 })
                 .await;
-            eprintln!(
-                "rockhopper: indexed {} apps in {:?}",
-                found.len(),
-                started.elapsed()
-            );
             _ = this.update(cx, |this, cx| {
-                this.apps = Rc::new(found);
-                this.rebuild_entries();
-                this.fingerprint = fingerprint;
                 this.indexing = false;
-                cx.notify();
+                if let Some((found, fingerprint)) = changed {
+                    this.apps = Rc::new(found);
+                    this.rebuild_entries();
+                    this.fingerprint = fingerprint;
+                    cx.notify();
+                }
             });
         })
         .detach();
+    }
+}
+
+/// Packages and what the ranker matches for each. Built off the main thread:
+/// with 34,000 packages it takes long enough to drop frames.
+#[derive(Default)]
+struct NixList {
+    packages: Vec<nix::Package>,
+    candidates: Vec<Candidate>,
+}
+
+impl NixList {
+    fn load(path: &std::path::Path) -> std::io::Result<Self> {
+        let packages = nix::load(path)?;
+        let candidates = packages
+            .iter()
+            .map(|package| Candidate {
+                name: package.attr.clone(),
+                secondary: package
+                    .main_program
+                    .iter()
+                    .chain((!package.description.is_empty()).then_some(&package.description))
+                    .cloned()
+                    .collect(),
+                key: Some(nix_history_key(&package.attr)),
+            })
+            .collect();
+        Ok(Self {
+            packages,
+            candidates,
+        })
     }
 }
 
@@ -1026,10 +1094,29 @@ fn report(result: std::io::Result<()>, item: &Item, apps: &[DesktopApp]) {
     }
 }
 
-/// The configured output, else the one the compositor says has focus, else the primary.
+/// Create the launcher window with a fresh view in it.
+fn open_view(
+    launcher: &Entity<Launcher>,
+    start: Start,
+    options: WindowOptions,
+    cx: &mut App,
+) -> gpui_kit::Result<(AnyWindowHandle, WeakEntity<view::LauncherView>)> {
+    let mut weak = WeakEntity::new_invalid();
+    let handle = cx.open_window(options, |window, cx| {
+        let view = cx.new(|cx| view::LauncherView::new(launcher.clone(), start, window, cx));
+        weak = view.downgrade();
+        // gpui-kit's root paints the theme background; the backdrop is ours
+        // to draw.
+        cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
+    })?;
+    Ok((handle.into(), weak))
+}
+
+/// The configured output, else the one the compositor says has focus, else the
+/// primary. The compositor is asked only when its answer can matter.
 fn target_display(
     configured: Option<&str>,
-    focused: Option<String>,
+    focused: impl FnOnce() -> Option<String>,
     cx: &gpui_kit::App,
 ) -> Option<Rc<dyn PlatformDisplay>> {
     let by_name = |name: String| {
@@ -1041,7 +1128,12 @@ fn target_display(
     configured
         .map(str::to_owned)
         .and_then(by_name)
-        .or_else(|| focused.and_then(by_name))
+        .or_else(|| {
+            (cx.displays().len() > 1)
+                .then(focused)
+                .flatten()
+                .and_then(by_name)
+        })
         .or_else(|| cx.primary_display())
 }
 

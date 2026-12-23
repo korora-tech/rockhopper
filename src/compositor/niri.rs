@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    BuiltinCommand, Compositor, FocusedWindow, Label, Op, Output, Scope, Window, Workspace,
-    exchange,
+    BuiltinCommand, Compositor, FocusedWindow, Label, Op, Output, Scope, Snapshot, Window,
+    Workspace, exchange,
 };
 
 pub struct Niri;
@@ -394,6 +394,34 @@ impl Compositor for Niri {
         reply["Ok"]["FocusedOutput"]["name"]
             .as_str()
             .map(str::to_owned)
+    }
+
+    /// The focused window is part of the window list, and the workspaces name
+    /// each window's place, so three requests answer everything. They are
+    /// sent together: niri may take a frame to answer each.
+    fn snapshot(&self) -> Snapshot {
+        let (reply, workspaces, outputs) = std::thread::scope(|scope| {
+            let workspaces = scope.spawn(|| self.workspaces());
+            let outputs = scope.spawn(|| self.outputs());
+            (
+                request_result(&json!("Windows")),
+                workspaces.join().unwrap_or_default(),
+                outputs.join().unwrap_or_default(),
+            )
+        });
+        let (focused_window, windows) = match reply {
+            Ok(reply) => (
+                focused_window_from_reply(reply.clone()),
+                windows_from_reply(reply, workspaces.clone()),
+            ),
+            Err(err) => (Err(err), Vec::new()),
+        };
+        Snapshot {
+            focused_window,
+            windows,
+            workspaces,
+            outputs,
+        }
     }
 
     fn focus_window(&self, id: &str) -> io::Result<()> {

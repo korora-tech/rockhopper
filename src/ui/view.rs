@@ -12,12 +12,11 @@ use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Div, Entity,
-    FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent,
-    KeyUpEvent, Keystroke, MouseButton, ObjectFit, ParentElement as _, Render, ScrollStrategy,
-    Stateful, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
-    UniformListScrollHandle, Window, actions, div, ease_out_quint, hsla, img, px, relative,
-    uniform_list, white,
+    AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, KeyUpEvent, Keystroke,
+    MouseButton, ObjectFit, ParentElement as _, Render, ScrollStrategy, Stateful,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
+    UniformListScrollHandle, Window, actions, div, hsla, img, px, relative, uniform_list, white,
 };
 
 use super::launcher::NixStatus;
@@ -1653,12 +1652,9 @@ impl Render for LauncherView {
                     &theme,
                 ))
             })
-            .children(menu)
-            .with_animation(
-                "panel-in",
-                Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-                |panel, t| panel.opacity(t).mt(px(8. * (1. - t))),
-            );
+            // No entrance animation: a fade starts from an invisible frame,
+            // which only makes the launcher feel slow to appear.
+            .children(menu);
 
         let backdrop = if appearance.dim {
             hsla(0., 0., 0., 0.2)

@@ -47,6 +47,14 @@ pub struct FocusedWindow {
     pub is_floating: bool,
 }
 
+/// What the launcher reads from the compositor each time it opens.
+pub struct Snapshot {
+    pub focused_window: io::Result<Option<FocusedWindow>>,
+    pub windows: Vec<Window>,
+    pub workspaces: Vec<Workspace>,
+    pub outputs: Vec<Output>,
+}
+
 /// A window or column operation, named for what it does rather than for any
 /// one compositor's request.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,6 +134,18 @@ pub trait Compositor: Send + Sync {
     fn focused_window(&self) -> io::Result<Option<FocusedWindow>>;
     /// The output with keyboard focus, such as `DP-1`.
     fn focused_output(&self) -> Option<String>;
+
+    /// Everything the launcher needs when it opens. Backends override this
+    /// to ask for each thing once: every request is a round trip that the
+    /// first frame waits for.
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            focused_window: self.focused_window(),
+            windows: self.windows(),
+            workspaces: self.workspaces(),
+            outputs: self.outputs(),
+        }
+    }
 
     fn focus_window(&self, id: &str) -> io::Result<()>;
     /// Perform `op` on the window `id`, focusing it first where the
