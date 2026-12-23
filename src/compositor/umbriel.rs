@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use serde_json::{Map, Value, json};
 
 use super::{
-    BuiltinCommand, Compositor, FocusedWindow, Label, Op, Output, Scope, Window, Workspace,
-    exchange,
+    BuiltinCommand, Compositor, FocusedWindow, Label, Op, Output, Scope, Snapshot, Window,
+    Workspace, exchange,
 };
 
 /// `$UMBRIEL_SOCKET`, else the path Umbriel uses when the variable is unset.
@@ -319,6 +319,28 @@ impl Compositor for Umbriel {
             .map(str::to_owned)
     }
 
+    /// As the default, but asks for the workspaces once and sends the
+    /// requests together.
+    fn snapshot(&self) -> Snapshot {
+        std::thread::scope(|scope| {
+            let windows = scope.spawn(|| self.query("windows"));
+            let workspaces = scope.spawn(|| self.workspaces());
+            let outputs = scope.spawn(|| self.outputs());
+            let focused_window = self.focused_window();
+            let workspaces = workspaces.join().unwrap_or_default();
+            let windows = match windows.join() {
+                Ok(Ok(payload)) => windows_from_payload(&payload, &workspaces),
+                _ => Vec::new(),
+            };
+            Snapshot {
+                focused_window,
+                windows,
+                workspaces,
+                outputs: outputs.join().unwrap_or_default(),
+            }
+        })
+    }
+
     fn focus_window(&self, id: &str) -> io::Result<()> {
         self.action("window-focus", json!({ "window": id }))
     }
@@ -374,6 +396,49 @@ impl Compositor for Umbriel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snapshot_asks_for_each_thing_once() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let socket =
+            std::env::temp_dir().join(format!("rockhopper-snapshot-{}.sock", std::process::id()));
+        _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let cmd = request["cmd"].as_str().unwrap().to_owned();
+                let payload = match cmd.as_str() {
+                    "windows" => json!([{ "id": "abc", "title": "Notes", "workspace": 3 }]),
+                    "workspaces" => json!([{ "id": 3, "name": "WEB", "named": true, "index": 1 }]),
+                    "outputs" => json!({ "outputs": [{ "name": "DP-1" }] }),
+                    _ => json!({ "id": "abc", "floating": true }),
+                };
+                writeln!(&stream, "{}", json!({ "ok": payload })).unwrap();
+                asked.push(cmd);
+            }
+            asked.sort();
+            asked
+        });
+
+        let snapshot = Umbriel::new(socket.clone()).snapshot();
+        let asked = server.join().unwrap();
+        _ = std::fs::remove_file(&socket);
+
+        assert_eq!(
+            asked,
+            ["focused-window", "outputs", "windows", "workspaces"]
+        );
+        assert_eq!(snapshot.focused_window.unwrap().unwrap().id, "abc");
+        assert_eq!(snapshot.windows[0].workspace.as_deref(), Some("WEB"));
+        assert_eq!(snapshot.outputs[0].name, "DP-1");
+    }
 
     #[test]
     fn window_listing_maps_to_windows_with_workspace_names() {

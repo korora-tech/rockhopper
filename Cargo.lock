@@ -2736,8 +2736,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-wgpu"
 version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b1cdb26c1503bf9662ee8fbc5ab0b44b2deeee4b5c12dc67491ba6fb5fc544b"
+source = "git+https://github.com/rawkode/gpui?rev=cca573187fcb804ec5c0af279bf625d0adcc5ad4#cca573187fcb804ec5c0af279bf625d0adcc5ad4"
 dependencies = [
  "anyhow",
  "bytemuck",

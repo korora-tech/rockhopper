@@ -36,6 +36,12 @@ zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-cr
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 brotli = { version = "8", default-features = false, features = ["std"] }
 
+# GPUI's renderer, sharing its render pipelines between windows. The published
+# one compiles every shader again for each new window: on every hotkey press.
+# A new rev needs a new hash in nix/package.nix.
+[patch.crates-io]
+gpui-pre-wgpu = { git = "https://github.com/rawkode/gpui", rev = "cca573187fcb804ec5c0af279bf625d0adcc5ad4" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

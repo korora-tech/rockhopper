@@ -103,9 +103,10 @@ fn run_daemon(first: Option<Request>) {
             gpui_kit::init(cx);
             ui::bind_keys(cx);
             let launcher = cx.new(ui::Launcher::new);
-            if let Some(request) = first {
-                launcher.update(cx, |l, cx| l.handle(request, cx));
-            }
+            launcher.update(cx, |l, cx| match first {
+                Some(request) => l.handle(request, cx),
+                None => l.warm_up(cx),
+            });
             cx.spawn(async move |cx| {
                 while let Ok(request) = rx.recv().await {
                     launcher.update(cx, |l, cx| l.handle(request, cx));
