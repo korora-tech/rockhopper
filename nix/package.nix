@@ -29,7 +29,10 @@ rustPlatform.buildRustPackage {
     ];
   };
 
-  cargoLock.lockFile = ../Cargo.lock;
+  cargoLock = {
+    lockFile = ../Cargo.lock;
+    outputHashes."gpui-pre-wgpu-0.3.9" = "sha256-+DMRf9Pae9YCwB5nI2xjAlTDQdAlCOnlOXtezkHsJ3Y=";
+  };
 
   nativeBuildInputs = [
     # Not a shell script: `rockhopper` runs on every hotkey press.
